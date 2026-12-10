@@ -4,73 +4,88 @@ A retrieval-augmented generation (RAG) service in .NET 10 that answers customer 
 policies with citations, built to be measured: every quality claim is backed by an eval run
 (see [`docs/experiments.md`](docs/experiments.md)).
 
-> **Status:** step 1 of 7 (ingestion) in progress. `/ask`, the tool-calling agent, the eval suite,
-> observability and guardrails are not built yet.
+> **Status:** steps 1-2 of 7 (ingestion, retrieval + grounded answers). The tool-calling agent, eval suite,
+> observability and guardrails come next.
 
-## What works today
+## What works
 
-- **Ingestion pipeline** (`POST /ingest`): load documents → chunk → embed → store.
+- **Ingestion** (`POST /ingest`): load documents → chunk → embed → store.
   - Configurable chunking: `Paragraph` (packs whole paragraphs up to a size) or `FixedSize` (sliding window with overlap).
   - Idempotent: each document has a fingerprint (content + chunking config + embedding model); unchanged documents are skipped, changed ones are replaced atomically.
-  - Every chunk keeps its character offsets in the source document, for precise citations later.
-- **Storage**: PostgreSQL + pgvector (HNSW index, cosine distance) via EF Core, or an in-memory store for running without a database.
-- **Embeddings** behind `Microsoft.Extensions.AI`'s `IEmbeddingGenerator`, so providers can be swapped by config:
-  - `Ollama` (default): local [`bge-m3`](https://ollama.com/library/bge-m3), a multilingual model (Turkish included), 1024 dimensions, no API key.
-  - `Hashing`: deterministic offline stand-in (lexical overlap only) for tests and running without a model server.
-  - Every provider is wrapped in `ValidatingEmbeddingGenerator`, which fails fast if the model's vector length differs from
-    `Embeddings:Dimensions` instead of letting a mismatch reach the database.
-- **Verification status:** ran end-to-end against live Ollama `bge-m3` + PostgreSQL/pgvector (Docker Compose):
-  4 documents → 13 chunks, all stored as unit-length 1024-dim vectors with the HNSW index; first ingest ~3.4 s
-  (includes loading the model), a repeat run skips everything in ~5 ms. A manual nearest-neighbour check of three
-  questions returned the right paragraph first each time; that is a smoke test, not a metric (the eval suite is step 4).
-- **Sample corpus**: `data/documents/` holds self-written policies for a *fictional* bus company (Turkish).
+  - Every chunk keeps its character offsets in the source document, so citations point at exact spans.
+- **Grounded answers** (`POST /ask`): embed the question → top-k chunks from pgvector → the chat model answers from
+  numbered sources and must reply with JSON `{"supported", "answer", "citations"}`.
+  - The reply is validated, not trusted: every citation must name a source that was given; an invalid reply is retried once
+    with the validation error, then refused.
+  - Refuses instead of guessing when nothing relevant is retrieved (`Retrieval:MinScore`, off by default), when the model
+    reports that the sources do not cover the question, or when its output stays invalid.
+  - The response carries the citations (chunk id, document, offsets, text), every retrieved chunk with its score, and
+    diagnostics: models, prompt version, token counts, retrieval and generation latency.
+- **Models behind `Microsoft.Extensions.AI`** (`IEmbeddingGenerator`, `IChatClient`), swappable by config. Defaults run
+  locally in Ollama, no API key:
+  - Embeddings: [`bge-m3`](https://ollama.com/library/bge-m3), multilingual (Turkish included), 1024 dimensions, wrapped in a
+    validator that fails fast if the model's vector length differs from `Embeddings:Dimensions`.
+  - Chat: [`qwen2.5:14b`](https://ollama.com/library/qwen2.5), temperature 0, JSON output, explicit 8K context window
+    (Ollama silently drops the start of an over-long prompt, which is where the system prompt is).
+  - `Hashing`: a deterministic offline embedding stand-in for tests.
+- **Storage**: PostgreSQL + pgvector (HNSW index, cosine distance) via EF Core, or an in-memory store.
+- **Sample corpus**: `data/documents/` holds 8 self-written policy documents for a *fictional* bus company (Turkish).
+
+### Verified live, and what went wrong
+
+Ran against Ollama (`bge-m3` + `qwen2.5:14b`, both on an RTX 5070 Ti) and PostgreSQL/pgvector in Docker Compose:
+
+- The first `/ask` after start-up took ~51 s (loading the 9 GB model into GPU memory); later ones take 1-4 s with ~1.3K input tokens.
+- "Ek bagaj ücreti kaç TL?" was correctly refused: the corpus mentions an excess-baggage fee but not its amount.
+- **Wrong answer found:** "Kalkışa 2 saat kala biletimi iade edebilir miyim?" was answered "yes, with a 10% fee". The correct
+  answer is no (under 3 hours, no refund). Retrieval was right and the model even cited the chunk with the 3-hour rule; it
+  mis-applied the time windows. This is the kind of error the eval suite (step 4) is built to count.
+- Without guardrails, a TC identity number in the question reached the model, and an injection-style question was
+  refused only because the model judged it unsupported. Both are addressed in step 6.
+- A test-harness bug worth recording: a PowerShell 5.1 script saved as UTF-8 without BOM sent mojibake Turkish questions;
+  the model still answered most of them, which is exactly why harness checks need to look at what was actually sent.
 
 ## Architecture
 
 ```
-data/documents/*.md ──► FileSystemDocumentLoader
-                              │
-                              ▼
-                        ITextChunker (Paragraph | FixedSize)
-                              │  TextChunk(index, text, start/end offsets)
-                              ▼
-               IEmbeddingGenerator<string, Embedding<float>>   (batched)
-                              │
-                              ▼
-                 IChunkStore ── PgVectorChunkStore (documents, chunks: vector(N) + HNSW)
-                            └─ InMemoryChunkStore
+                 ┌───────────── POST /ingest ─────────────┐
+data/documents ──► loader ──► chunker ──► IEmbeddingGenerator ──► IChunkStore (pgvector)
+                                                                        │
+                 ┌───────────── POST /ask ────────────────┐            │
+question ──► IEmbeddingGenerator ──► IChunkRetriever (top-k, cosine) ◄──┘
+                                        │
+                                        ▼
+                   AnswerPrompt (numbered <source> tags, JSON reply)
+                                        │
+                                        ▼
+                     IChatClient ──► ModelAnswer validation ──► citations → source spans
 ```
 
 | Project | Purpose |
 | --- | --- |
-| `src/RagService.Core` | Chunking, document loading, embeddings, ingestion pipeline, storage |
-| `src/RagService.Api` | ASP.NET Core minimal API, configuration and DI |
-| `tests/RagService.Tests` | xUnit tests (chunker properties, pipeline idempotency, embeddings) |
+| `src/RagService.Core` | Chunking, ingestion, retrieval, answering; provider-agnostic |
+| `src/RagService.Infrastructure` | DI composition, Ollama clients, storage selection (shared by API and eval) |
+| `src/RagService.Api` | ASP.NET Core minimal API |
+| `tests/RagService.Tests` | xUnit tests (chunker properties, idempotency, prompt/JSON validation, retries, refusals) |
 
 ## Run
 
-Prerequisites: .NET 10 SDK, Docker.
+Prerequisites: .NET 10 SDK, Docker (an NVIDIA GPU is strongly recommended for the 14B chat model).
 
 ```bash
-docker compose up -d                              # PostgreSQL 17 + pgvector (:5432), Ollama (:11434)
-docker compose exec ollama ollama pull bge-m3     # one-time model download (~1.2 GB)
-dotnet run --project src/RagService.Api           # Development: creates the schema on first /ingest
-curl -X POST http://localhost:5034/ingest         # http profile in launchSettings.json
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d   # Postgres+pgvector, Ollama with GPU
+docker compose exec ollama ollama pull bge-m3                            # ~1.2 GB
+docker compose exec ollama ollama pull qwen2.5:14b                       # ~9 GB
+dotnet run --project src/RagService.Api                                  # http://localhost:5034
+curl -X POST http://localhost:5034/ingest
+curl -X POST http://localhost:5034/ask -H "Content-Type: application/json" \
+     -d '{"question": "Kedimi otobüse götürebilir miyim?"}'
 ```
 
-Already running Ollama natively? Start only the database (`docker compose up -d postgres`) and run `ollama pull bge-m3`.
+Without a GPU, drop `-f docker-compose.gpu.yml` (expect much slower answers) or set `Chat:Model` to a smaller model.
+Already running Ollama natively? Start only the database: `docker compose up -d postgres`.
 
-Without Docker or a model, use the in-memory store and the hashing embedder:
-
-```bash
-Storage__Provider=InMemory Embeddings__Provider=Hashing dotnet run --project src/RagService.Api
-```
-
-Tests:
-
-```bash
-dotnet test
-```
+Tests: `dotnet test` (no Docker needed: models are stubbed).
 
 ## Configuration
 
@@ -81,20 +96,21 @@ dotnet test
 | `Documents:Path` | `../../data/documents` | Relative to the API project folder |
 | `Chunking:Strategy` | `Paragraph` | `Paragraph` or `FixedSize` |
 | `Chunking:ChunkSize` / `ChunkOverlap` | `800` / `100` | Characters, not tokens |
-| `Ingestion:EmbeddingBatchSize` | `32` | Chunks per embedding request |
-| `Embeddings:Provider` | `Ollama` | `Ollama` or `Hashing` |
-| `Embeddings:Model` / `Endpoint` | `bge-m3` / `http://localhost:11434` | Ollama only |
+| `Embeddings:Provider` / `Model` | `Ollama` / `bge-m3` | Or `Hashing` (offline) |
 | `Embeddings:Dimensions` | `1024` | Must equal the model's output; fixes the `vector(N)` column |
+| `Retrieval:TopK` / `MinScore` | `5` / `0` | `MinScore` 0 = no similarity floor |
+| `Answer:Temperature` / `MaxOutputTokens` / `MaxAttempts` | `0` / `400` / `2` | Attempts = first reply + retries on invalid output |
+| `Chat:Model` / `ContextWindow` | `qwen2.5:14b` / `8192` | Ollama `num_ctx` |
 | `Storage:Provider` | `Postgres` | `Postgres` or `InMemory` |
 | `ConnectionStrings:Rag` | dev value in `appsettings.Development.json` | Local Docker database only |
 
-Secrets (API keys) go in `dotnet user-secrets` or an ignored `.env`, never in appsettings; see `.env.example`.
+Secrets (API keys for hosted providers) go in `dotnet user-secrets` or an ignored `.env`, never in appsettings.
 
 ## Known gaps
 
-- Documents removed from the folder are not pruned from the store yet.
-- Schema is created with `EnsureCreated` in Development; EF migrations are next now that the embedding model (and so the vector dimension) is chosen.
-- The sample corpus (4 documents, 13 chunks) is too small for meaningful retrieval metrics; it grows before the eval suite.
+- Documents removed from the folder are not pruned from the store.
+- Schema is created with `EnsureCreated` in Development; EF migrations are still to do.
+- No conversation history: `/ask` answers single questions.
 
 ## Latest eval numbers
 
