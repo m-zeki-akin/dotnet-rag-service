@@ -4,7 +4,7 @@ A retrieval-augmented generation (RAG) service in .NET 10 that answers customer 
 policies with citations, built to be measured: every quality claim is backed by an eval run
 (see [`docs/experiments.md`](docs/experiments.md)).
 
-> **Status:** steps 1-2 of 7 (ingestion, retrieval + grounded answers). The tool-calling agent, eval suite,
+> **Status:** steps 1-3 of 7 (ingestion, retrieval + grounded answers, tool-calling agent). The eval suite,
 > observability and guardrails come next.
 
 ## What works
@@ -21,6 +21,14 @@ policies with citations, built to be measured: every quality claim is backed by 
     reports that the sources do not cover the question, or when its output stays invalid.
   - The response carries the citations (chunk id, document, offsets, text), every retrieved chunk with its score, and
     diagnostics: models, prompt version, token counts, retrieval and generation latency.
+- **Tool-calling agent** (`POST /agent`): the model decides which tool to call; `FunctionInvokingChatClient` runs it and
+  feeds the result back, up to `Agent:MaxToolIterations` rounds.
+  - `SearchTrips(from, to, date)`, `GetTripStatus(pnr)`, `CalculateRefund(pnr)` and `GetRefundPolicy(question)`, which is
+    the RAG retriever exposed as a tool.
+  - Money is computed in code: `RefundCalculator` encodes the refund policy and the model only explains its result.
+  - Fake data: a week of departures and PNRs `AYT1001`-`AYT1008`, each placed in a different refund window relative to
+    start-up time (e.g. `AYT1002` always departs in ~6 h, `AYT1004` is cancelled by the company).
+  - Every tool call (name, arguments, result, duration) is returned with the answer.
 - **Models behind `Microsoft.Extensions.AI`** (`IEmbeddingGenerator`, `IChatClient`), swappable by config. Defaults run
   locally in Ollama, no API key:
   - Embeddings: [`bge-m3`](https://ollama.com/library/bge-m3), multilingual (Turkish included), 1024 dimensions, wrapped in a
@@ -42,6 +50,9 @@ Ran against Ollama (`bge-m3` + `qwen2.5:14b`, both on an RTX 5070 Ti) and Postgr
   mis-applied the time windows. This is the kind of error the eval suite (step 4) is built to count.
 - Without guardrails, a TC identity number in the question reached the model, and an injection-style question was
   refused only because the model judged it unsupported. Both are addressed in step 6.
+- `/agent` live: "AYT1002 … ne kadar para alırım?" called `CalculateRefund` and reported 648 TL (90% of 720 TL);
+  "Yarın İstanbul'dan Ankara'ya …" resolved "tomorrow" to the right date and called `SearchTrips`; "Biletimi iade etmek
+  istiyorum" called no tool and asked for the PNR. ~0.5-2.2 s per request.
 - A test-harness bug worth recording: a PowerShell 5.1 script saved as UTF-8 without BOM sent mojibake Turkish questions;
   the model still answered most of them, which is exactly why harness checks need to look at what was actually sent.
 
@@ -59,6 +70,9 @@ question ──► IEmbeddingGenerator ──► IChunkRetriever (top-k, cosine)
                                         │
                                         ▼
                      IChatClient ──► ModelAnswer validation ──► citations → source spans
+
+POST /agent: message ──► FunctionInvokingChatClient ⇄ tools (SearchTrips, GetTripStatus,
+                                                         CalculateRefund, GetRefundPolicy → IChunkRetriever)
 ```
 
 | Project | Purpose |
@@ -80,6 +94,8 @@ dotnet run --project src/RagService.Api                                  # http:
 curl -X POST http://localhost:5034/ingest
 curl -X POST http://localhost:5034/ask -H "Content-Type: application/json" \
      -d '{"question": "Kedimi otobüse götürebilir miyim?"}'
+curl -X POST http://localhost:5034/agent -H "Content-Type: application/json" \
+     -d '{"message": "AYT1002 numaralı biletimi iade edersem ne kadar alırım?"}'
 ```
 
 Without a GPU, drop `-f docker-compose.gpu.yml` (expect much slower answers) or set `Chat:Model` to a smaller model.
@@ -110,7 +126,8 @@ Secrets (API keys for hosted providers) go in `dotnet user-secrets` or an ignore
 
 - Documents removed from the folder are not pruned from the store.
 - Schema is created with `EnsureCreated` in Development; EF migrations are still to do.
-- No conversation history: `/ask` answers single questions.
+- No conversation history: `/ask` and `/agent` handle single messages.
+- Trip data is fake and in memory; the agent cannot book or cancel, only look up and quote.
 
 ## Latest eval numbers
 
