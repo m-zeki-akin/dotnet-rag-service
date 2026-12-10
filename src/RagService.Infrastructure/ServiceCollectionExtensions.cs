@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using OllamaSharp;
 using OllamaSharp.Models;
+using RagService.Core.Agent;
 using RagService.Core.Answering;
 using RagService.Core.Chunking;
 using RagService.Core.Documents;
@@ -72,8 +73,12 @@ public static class ServiceCollectionExtensions
         AddChat(services);
         AddStorage(services, configuration);
 
+        services.AddOptions<AgentOptions>().Bind(configuration.GetSection(AgentOptions.SectionName));
+        services.AddSingleton<ITripRepository, FakeTripRepository>();
+
         services.AddScoped<IngestionPipeline>();
         services.AddScoped<AskService>();
+        services.AddScoped<AgentService>();
         return services;
     }
 
