@@ -12,12 +12,11 @@
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
-    <PackageReference Include="Microsoft.Extensions.AI" Version="10.11.1" />
-    <PackageReference Include="OllamaSharp" Version="5.5.2" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\RagService.Core\RagService.Core.csproj" />
+    <ProjectReference Include="..\RagService.Infrastructure\RagService.Infrastructure.csproj" />
   </ItemGroup>
 
 </Project>

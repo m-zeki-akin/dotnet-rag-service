@@ -6,7 +6,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using OllamaSharp;
-using RagService.Api;
+using RagService.Infrastructure;
 using RagService.Core.Embeddings;
 
 namespace RagService.Tests.Embeddings;
@@ -76,7 +76,7 @@ public class EmbeddingProviderWiringTests
             .Build();
         return new ServiceCollection()
             .AddLogging()
-            .AddRagIngestion(configuration, AppContext.BaseDirectory)
+            .AddRagServices(configuration, AppContext.BaseDirectory)
             .BuildServiceProvider();
     }
 

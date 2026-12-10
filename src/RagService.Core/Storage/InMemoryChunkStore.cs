@@ -1,9 +1,11 @@
 using System.Collections.Concurrent;
+using System.Numerics.Tensors;
+using RagService.Core.Retrieval;
 
 namespace RagService.Core.Storage;
 
-/// <summary>Non-persistent store for tests and running without a database.</summary>
-public sealed class InMemoryChunkStore : IChunkStore
+/// <summary>Non-persistent store with brute-force cosine search, for tests and running without a database.</summary>
+public sealed class InMemoryChunkStore : IChunkStore, IChunkRetriever
 {
     private readonly ConcurrentDictionary<string, (DocumentRecord Document, IReadOnlyList<EmbeddedChunk> Chunks)> _documents = new();
 
@@ -19,5 +21,30 @@ public sealed class InMemoryChunkStore : IChunkStore
     {
         _documents[document.SourceId] = (document, chunks.ToArray());
         return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<RetrievedChunk>> SearchAsync(ReadOnlyMemory<float> queryEmbedding, int topK, CancellationToken cancellationToken = default)
+    {
+        IReadOnlyList<RetrievedChunk> results = _documents.Values
+            .SelectMany(entry => entry.Chunks.Select(c => new RetrievedChunk(
+                RetrievedChunk.MakeId(entry.Document.SourceId, c.Chunk.Index),
+                entry.Document.SourceId,
+                entry.Document.Title,
+                c.Chunk.Index,
+                c.Chunk.Text,
+                c.Chunk.StartOffset,
+                c.Chunk.EndOffset,
+                Cosine(queryEmbedding.Span, c.Embedding.Span))))
+            .OrderByDescending(r => r.Score)
+            .ThenBy(r => r.ChunkId, StringComparer.Ordinal)
+            .Take(topK)
+            .ToArray();
+        return Task.FromResult(results);
+    }
+
+    private static double Cosine(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
+    {
+        var similarity = TensorPrimitives.CosineSimilarity(a, b);
+        return float.IsNaN(similarity) ? 0 : similarity; // zero vectors
     }
 }

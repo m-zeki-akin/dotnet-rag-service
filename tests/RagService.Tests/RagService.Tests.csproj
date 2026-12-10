@@ -21,7 +21,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\RagService.Core\RagService.Core.csproj" />
-    <ProjectReference Include="..\..\src\RagService.Api\RagService.Api.csproj" />
+    <ProjectReference Include="..\..\src\RagService.Infrastructure\RagService.Infrastructure.csproj" />
   </ItemGroup>
 
 </Project>

@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.Options;
 using Pgvector;
 using RagService.Core.Embeddings;
@@ -33,6 +34,19 @@ public sealed class RagDbContext(DbContextOptions<RagDbContext> options, IOption
 {
     public DbSet<DocumentEntity> Documents => Set<DocumentEntity>();
     public DbSet<ChunkEntity> Chunks => Set<ChunkEntity>();
+
+    internal int Dimensions => embeddingOptions.Value.Dimensions;
+
+    protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder) =>
+        // EF caches the built model per context type; the vector dimension is part of the model, so key on it too.
+        optionsBuilder.ReplaceService<IModelCacheKeyFactory, DimensionAwareModelCacheKeyFactory>();
+
+    private sealed class DimensionAwareModelCacheKeyFactory : IModelCacheKeyFactory
+    {
+        public object Create(DbContext context, bool designTime) => context is RagDbContext rag
+            ? (context.GetType(), rag.Dimensions, designTime)
+            : (context.GetType(), designTime);
+    }
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
